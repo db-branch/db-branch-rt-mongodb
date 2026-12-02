@@ -1,0 +1,25 @@
+name: db-branch-rt-mongodb
+arch: ${GOARCH}
+version: ${VERSION}
+section: database
+priority: optional
+maintainer: db-branch
+description: MongoDB as a db-branch runtime module
+license: Apache-2.0
+depends:
+  - db-branch
+contents:
+  - src: dist/stage/db-branch-rt-mongodb
+    dst: /usr/lib/db-branch/runtimes/mongodb/db-branch-rt-mongodb
+    file_info: {mode: 0755, owner: root, group: root}
+  - src: dist/stage/manifest.json
+    dst: /usr/lib/db-branch/runtimes/mongodb/manifest.json
+    file_info: {mode: 0644, owner: root, group: root}
+  - src: dist/stage/manifest.json.sig
+    dst: /usr/lib/db-branch/runtimes/mongodb/manifest.json.sig
+    file_info: {mode: 0644, owner: root, group: root}
+  - src: dist/stage/runtimes.json
+    dst: /usr/lib/db-branch/runtimes/mongodb/runtimes.json
+    file_info: {mode: 0644, owner: root, group: root}
+scripts:
+  postinstall: packaging/postinst

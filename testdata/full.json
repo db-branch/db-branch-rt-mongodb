@@ -1,0 +1,92 @@
+{
+  "versions": [
+    {
+      "version": "9.0.8",
+      "downloads": [
+        {
+          "edition": "targeted",
+          "arch": "x86_64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-9.0.8.tgz",
+            "sha256": "834da9b0eb7cd5dcd95f69a56f3a249505307e12026f7b0951d5e502dde4b26a"
+          }
+        },
+        {
+          "edition": "targeted",
+          "arch": "aarch64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-aarch64-ubuntu2404-9.0.8.tgz",
+            "sha256": "7e3c23757d0cc13c44a8b8cd579956f9dfb36fbf279d774a1bae9f92ea479097"
+          }
+        },
+        {
+          "edition": "enterprise",
+          "arch": "x86_64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://downloads.mongodb.com/linux/mongodb-linux-x86_64-enterprise-ubuntu2404-9.0.8.tgz",
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          }
+        }
+      ]
+    },
+    {
+      "version": "8.2.12",
+      "downloads": [
+        {
+          "edition": "targeted",
+          "arch": "x86_64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-8.2.12.tgz",
+            "sha256": "7489c024860eb33ee50190fba3ba75efca4a50d94265c4882de6c2d1751a9b88"
+          }
+        }
+      ]
+    },
+    {
+      "version": "8.0.38",
+      "downloads": [
+        {
+          "edition": "targeted",
+          "arch": "x86_64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-8.0.38.tgz",
+            "sha256": "2885d4382bd47b96bfaf3edc7dec0ef44463e3e2a79479f584d20deb6182cda9"
+          }
+        }
+      ]
+    },
+    {
+      "version": "7.0.48",
+      "downloads": [
+        {
+          "edition": "targeted",
+          "arch": "x86_64",
+          "target": "ubuntu2204",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2204-7.0.48.tgz",
+            "sha256": "0412c4e1fad0ae2bb6503ba79c5bdcbd71b09c8a71e04f9173f28d40d101916b"
+          }
+        }
+      ]
+    },
+    {
+      "version": "8.0.39-rc0",
+      "downloads": [
+        {
+          "edition": "targeted",
+          "arch": "x86_64",
+          "target": "ubuntu2404",
+          "archive": {
+            "url": "https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-8.0.39-rc0.tgz",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        }
+      ]
+    }
+  ]
+}
