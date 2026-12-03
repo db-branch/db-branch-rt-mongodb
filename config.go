@@ -29,7 +29,9 @@ type configMode struct {
 	standalone    bool
 	authDisabled  bool
 	bindLocalOnly bool
-	portOverride  int
+	// socketPath, when set, makes mongod listen on that UNIX socket only (no TCP).
+	socketPath   string
+	portOverride int
 }
 
 func replSetName(i *pb.InstanceSpec) string {
@@ -98,12 +100,22 @@ func renderMongoConfig(i *pb.InstanceSpec, stateDir string, mode configMode) str
 	fmt.Fprintf(&b, "      cacheSizeGB: %.2f\n", cacheGB)
 	b.WriteString("net:\n")
 	fmt.Fprintf(&b, "  port: %d\n", port)
-	b.WriteString("  bindIp: " + yamlString(bindIP) + "\n")
-	// Disable the UNIX domain socket: db-branch's systemd unit creates /run/db-branch-rt
-	// with mode 0750 owned by root, blocking unprivileged db-branch-rt-mongodb traversal,
-	// and MongoDB clients/admin connect via loopback TCP.
-	b.WriteString("  unixDomainSocket:\n")
-	b.WriteString("    enabled: false\n")
+	if mode.socketPath != "" {
+		// Transient starts listen on a private UNIX socket only. bindIp holds the socket
+		// path alone, so no TCP listener exists for other local OS users to reach.
+		b.WriteString("  bindIp: " + yamlString(mode.socketPath) + "\n")
+		b.WriteString("  unixDomainSocket:\n")
+		b.WriteString("    enabled: true\n")
+		b.WriteString("    pathPrefix: " + yamlString(filepath.Dir(mode.socketPath)) + "\n")
+		b.WriteString("    filePermissions: 0700\n")
+	} else {
+		b.WriteString("  bindIp: " + yamlString(bindIP) + "\n")
+		// The regular start keeps the UNIX domain socket off: a socket under
+		// /run/db-branch-rt/<engine>/<id> can exceed the 107-byte sun_path limit for long
+		// instance IDs, and clients connect over TCP (127.0.0.1 / Bind).
+		b.WriteString("  unixDomainSocket:\n")
+		b.WriteString("    enabled: false\n")
+	}
 	b.WriteString("systemLog:\n")
 	b.WriteString("  destination: file\n")
 	b.WriteString("  path: " + yamlString(filepath.Join(stateDir, "log", "mongod.log")) + "\n")
