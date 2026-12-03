@@ -10,10 +10,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -424,5 +426,305 @@ func TestModule_異常系とPrepareRuntimeとTailLogとFreeze回復を検証す�
 	})
 	if err == nil || !strings.Contains(err.Error(), "shutdown transient") || prKill2.stopped == 0 {
 		t.Errorf("shutdown fail = %v, stopped=%d", err, prKill2.stopped)
+	}
+}
+
+type blockingProc struct {
+	killed atomic.Bool
+	done   chan struct{}
+	once   sync.Once
+}
+type blockingProcRunner struct{ last *blockingProc }
+
+func (r *blockingProcRunner) Start(context.Context, string, ...string) (runningProc, error) {
+	p := &blockingProc{done: make(chan struct{})}
+	r.last = p
+	return p, nil
+}
+func (p *blockingProc) Wait() error {
+	<-p.done
+	return errors.New("killed")
+}
+func (p *blockingProc) Kill() error {
+	p.killed.Store(true)
+	p.once.Do(func() { close(p.done) })
+	return nil
+}
+
+func TestModule_全メソッドの失敗経路と境界条件を網羅する(t *testing.T) {
+	ctx := context.Background()
+
+	// Zero-value module defaults & nil Process Kill
+	zero := &module{}
+	if zero.getClient() == nil || zero.getProc() == nil || zero.getPollInterval() != defaultPollInterval {
+		t.Fatal("zero module defaults unexpected")
+	}
+	if err := (&execRunningProc{cmd: &exec.Cmd{}}).Kill(); err != nil {
+		t.Errorf("Kill with nil Process = %v", err)
+	}
+
+	// Initialize failure paths & standalone mode
+	inst, _ := testInstance(t)
+	badM := &module{client: &fakeClient{}, proc: &fakeProc{}, pollInterval: time.Millisecond}
+	if _, err := badM.Initialize(ctx, &pb.InstanceRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("Initialize(nil) = %v", status.Code(err))
+	}
+	fileState := filepath.Join(t.TempDir(), "statefile")
+	_ = os.WriteFile(fileState, []byte("x"), 0o600)
+	if _, err := badM.Initialize(ctx, &pb.InstanceRequest{Instance: &pb.InstanceSpec{DataDir: inst.DataDir, StateDir: fileState, Ports: inst.Ports}}); status.Code(err) != codes.Internal {
+		t.Errorf("Initialize(file StateDir) = %v", status.Code(err))
+	}
+	for _, op := range []string{"initrs", "ensureadmin"} {
+		i2, _ := testInstance(t)
+		mOp := &module{client: &fakeClient{failOp: op}, proc: &fakeProc{}, pollInterval: time.Millisecond}
+		if _, err := mOp.Initialize(ctx, &pb.InstanceRequest{Instance: i2}); status.Code(err) != codes.Internal {
+			t.Errorf("Initialize(%s) = %v", op, status.Code(err))
+		}
+	}
+	// Standalone Initialize skips InitReplSet and allows port 0
+	iStand, _ := testInstance(t)
+	iStand.Ports = nil
+	_ = os.WriteFile(filepath.Join(iStand.DataDir, standaloneMarker), []byte("standalone\n"), 0o600)
+	fcStand := &fakeClient{}
+	if _, err := (&module{client: fcStand, proc: &fakeProc{}, pollInterval: time.Millisecond}).Initialize(ctx, &pb.InstanceRequest{Instance: iStand}); err != nil {
+		t.Fatalf("Initialize(standalone): %v", err)
+	}
+	if fcStand.initCalls != 0 {
+		t.Errorf("standalone Initialize called InitReplSet %d times", fcStand.initCalls)
+	}
+	// writeInstanceConfig failure when mongod.conf is a non-empty dir
+	iBadCfg, _ := testInstance(t)
+	_ = os.MkdirAll(filepath.Join(iBadCfg.StateDir, "mongod.conf", "sub"), 0o755)
+	if _, err := badM.Initialize(ctx, &pb.InstanceRequest{Instance: iBadCfg}); status.Code(err) != codes.Internal {
+		t.Errorf("Initialize(bad conf target) = %v", status.Code(err))
+	}
+
+	// PrepareClone failure paths
+	if _, err := badM.PrepareClone(ctx, &pb.InstanceRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("PrepareClone(nil) = %v", status.Code(err))
+	}
+	iLockDir, _ := testInstance(t)
+	_ = os.MkdirAll(filepath.Join(iLockDir.DataDir, "mongod.lock", "sub"), 0o755)
+	if _, err := badM.PrepareClone(ctx, &pb.InstanceRequest{Instance: iLockDir}); status.Code(err) != codes.Internal {
+		t.Errorf("PrepareClone(unremovable lock) = %v", status.Code(err))
+	}
+	for _, op := range []string{"hasrs", "ensureadmin", "dropnonadmin", "droplocal", "initrs"} {
+		i3, _ := testInstance(t)
+		mOp := &module{client: &fakeClient{hasRS: true, failOp: op}, proc: &fakeProc{}, pollInterval: time.Millisecond}
+		if _, err := mOp.PrepareClone(ctx, &pb.InstanceRequest{Instance: i3}); status.Code(err) != codes.Internal {
+			t.Errorf("PrepareClone(%s) = %v", op, status.Code(err))
+		}
+	}
+
+	// PrepareStart, Quiesce, CreateUser, PreFreeze, PostFreeze failures
+	if _, err := badM.PrepareStart(ctx, &pb.InstanceRequest{Instance: &pb.InstanceSpec{Id: "x"}}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("PrepareStart(no port) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{failOp: "shutdown"}}).Quiesce(ctx, &pb.QuiesceRequest{Instance: inst, Mode: pb.StopMode_STOP_MODE_CLEAN}); status.Code(err) != codes.Internal {
+		t.Errorf("Quiesce(shutdown err) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{failOp: "createuser"}}).CreateUser(ctx, &pb.CreateUserRequest{Instance: inst, User: "u", Password: "p"}); status.Code(err) != codes.Internal {
+		t.Errorf("CreateUser(running fail) = %v", status.Code(err))
+	}
+	// Stopped CreateUser with no admin.pw (authDisabled=true) and failure inside transient
+	iNoAdmin, _ := testInstance(t)
+	if _, err := (&module{client: &fakeClient{pingFailOnce: true}, proc: &fakeProc{}, pollInterval: time.Millisecond}).CreateUser(ctx, &pb.CreateUserRequest{Instance: iNoAdmin, User: "u", Password: "p"}); err != nil {
+		t.Errorf("CreateUser(stopped no admin.pw) = %v", err)
+	}
+	if _, err := (&module{client: &fakeClient{pingFailOnce: true, failOp: "createuser"}, proc: &fakeProc{}, pollInterval: time.Millisecond}).CreateUser(ctx, &pb.CreateUserRequest{Instance: iNoAdmin, User: "u", Password: "p"}); status.Code(err) != codes.Internal {
+		t.Errorf("CreateUser(stopped fail) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{failOp: "fsynclock"}}).PreFreeze(ctx, &pb.InstanceRequest{Instance: inst}); status.Code(err) != codes.Internal {
+		t.Errorf("PreFreeze(err) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{failOp: "fsyncunlock"}}).PostFreeze(ctx, &pb.PostFreezeRequest{Instance: inst}); status.Code(err) != codes.Internal {
+		t.Errorf("PostFreeze(err) = %v", status.Code(err))
+	}
+
+	// CheckUpgrade / StartUpgraded / hasInstalledMongoBinary validation
+	if _, err := badM.CheckUpgrade(ctx, &pb.CheckUpgradeRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("CheckUpgrade(nil) = %v", status.Code(err))
+	}
+	if _, err := badM.CheckUpgrade(ctx, &pb.CheckUpgradeRequest{Instance: &pb.InstanceSpec{Id: "x"}, ToVersion: "8.0.39"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("CheckUpgrade(no port) = %v", status.Code(err))
+	}
+	if _, err := badM.CheckUpgrade(ctx, &pb.CheckUpgradeRequest{Instance: &pb.InstanceSpec{Id: "x", Ports: inst.Ports}, ToVersion: "8.0.39"}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("CheckUpgrade(empty datadir) = %v", status.Code(err))
+	}
+	if _, err := badM.CheckUpgrade(ctx, &pb.CheckUpgradeRequest{Instance: &pb.InstanceSpec{Id: "x", DataDir: filepath.Join(t.TempDir(), "missing"), Ports: inst.Ports}, ToVersion: "8.0.39"}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("CheckUpgrade(unreadable datadir) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{pingErr: errors.New("down")}}).CheckUpgrade(ctx, &pb.CheckUpgradeRequest{Instance: inst, ToVersion: "8.0.39"}); status.Code(err) != codes.Unavailable {
+		t.Errorf("CheckUpgrade(unreachable) = %v", status.Code(err))
+	}
+	// Empty i.Version uses "current" label
+	instNoVer := &pb.InstanceSpec{Id: inst.Id, RuntimeDir: inst.RuntimeDir, DataDir: inst.DataDir, StateDir: inst.StateDir, Ports: inst.Ports}
+	if plan, err := badM.CheckUpgrade(ctx, &pb.CheckUpgradeRequest{Instance: instNoVer, ToVersion: "8.0.39"}); err != nil || len(plan.Findings) == 0 {
+		t.Errorf("CheckUpgrade(empty version) = %+v, %v", plan, err)
+	}
+	if err := hasInstalledMongoBinary(ctx, "", "8.0.39"); err == nil {
+		t.Error("empty runtimeDir must fail")
+	}
+	if _, err := badM.StartUpgraded(ctx, &pb.StartUpgradedRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("StartUpgraded(nil) = %v", status.Code(err))
+	}
+	if up, err := badM.StartUpgraded(ctx, &pb.StartUpgradedRequest{Instance: instNoVer}); err != nil || !strings.Contains(up.Findings[0].Message, "upgraded MongoDB") {
+		t.Errorf("StartUpgraded(no version) = %+v, %v", up, err)
+	}
+
+	// DumpSource / Load validation
+	if _, err := badM.DumpSource(ctx, &pb.DumpSourceRequest{Source: &pb.RefreshSource{Host: "bad host", Port: 27017}, OutPath: "/tmp/x"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("DumpSource(bad host) = %v", status.Code(err))
+	}
+	if _, err := badM.DumpSource(ctx, &pb.DumpSourceRequest{Source: &pb.RefreshSource{Host: "127.0.0.1", Port: 70000}, OutPath: "/tmp/x"}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("DumpSource(bad port) = %v", status.Code(err))
+	}
+	if _, err := badM.Load(ctx, &pb.LoadRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("Load(nil) = %v", status.Code(err))
+	}
+	if _, err := (&module{client: &fakeClient{failOp: "load"}}).Load(ctx, &pb.LoadRequest{Instance: inst, DumpPath: "/tmp/x"}); status.Code(err) != codes.Internal {
+		t.Errorf("Load(fail) = %v", status.Code(err))
+	}
+
+	// PrepareRuntime: non-regular bin/mongod (directory) fails
+	dirBinStage := filepath.Join(t.TempDir(), "dirbin")
+	_ = os.MkdirAll(filepath.Join(dirBinStage, "bin", "mongod"), 0o755)
+	if _, err := zero.PrepareRuntime(ctx, &pb.PrepareRuntimeRequest{StagingDir: dirBinStage}); status.Code(err) != codes.Internal {
+		t.Errorf("PrepareRuntime(dir bin) = %v", status.Code(err))
+	}
+
+	// ensureInstanceDirs / writeInstanceConfig / saveAdminPassword failure paths
+	fData := filepath.Join(t.TempDir(), "datafile")
+	_ = os.WriteFile(fData, []byte("x"), 0o600)
+	if err := zero.ensureInstanceDirs(&pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir()}); err == nil {
+		t.Error("ensureInstanceDirs with file DataDir must fail")
+	}
+	if err := zero.ensureInstanceDirs(&pb.InstanceSpec{DataDir: t.TempDir(), StateDir: fData}); err == nil {
+		t.Error("ensureInstanceDirs with file StateDir must fail")
+	}
+	badKeyState := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badKeyState, "keyfile", "sub"), 0o755)
+	if _, err := zero.writeInstanceConfig(&pb.InstanceSpec{DataDir: t.TempDir(), StateDir: badKeyState}, configMode{}); err == nil {
+		t.Error("writeInstanceConfig with dir keyfile must fail")
+	}
+	// ensureKeyFile reuse existing keyfile
+	reuseState := t.TempDir()
+	if err := ensureKeyFile(reuseState); err != nil {
+		t.Fatal(err)
+	}
+	firstKF, _ := os.ReadFile(filepath.Join(reuseState, "keyfile"))
+	if err := ensureKeyFile(reuseState); err != nil {
+		t.Fatal(err)
+	}
+	secondKF, _ := os.ReadFile(filepath.Join(reuseState, "keyfile"))
+	if !slices.Equal(firstKF, secondKF) {
+		t.Error("ensureKeyFile overwrote existing keyfile")
+	}
+	// saveAdminPassword failure on DataDir
+	badSaveData := filepath.Join(t.TempDir(), "badsave")
+	_ = os.MkdirAll(filepath.Join(badSaveData, adminPasswordFile, "sub"), 0o755)
+	if err := saveAdminPassword(t.TempDir(), badSaveData, "pw"); err == nil {
+		t.Error("saveAdminPassword with dir target in DataDir must fail")
+	}
+
+	// PrepareStart / StartUpgraded writeInstanceConfig failure, readTailLog empty file
+	if _, err := zero.PrepareStart(ctx, &pb.InstanceRequest{Instance: &pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir(), Ports: inst.Ports}}); status.Code(err) != codes.Internal {
+		t.Errorf("PrepareStart(bad DataDir) = %v", status.Code(err))
+	}
+	if _, err := zero.StartUpgraded(ctx, &pb.StartUpgradedRequest{Instance: &pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir(), Ports: inst.Ports}}); status.Code(err) != codes.Internal {
+		t.Errorf("StartUpgraded(bad DataDir) = %v", status.Code(err))
+	}
+	emptyLogInst := &pb.InstanceSpec{StateDir: t.TempDir()}
+	_ = os.MkdirAll(filepath.Join(emptyLogInst.StateDir, "log"), 0o755)
+	_ = os.WriteFile(filepath.Join(emptyLogInst.StateDir, "log", "mongod.log"), nil, 0o600)
+	if txt, err := zero.readTailLog(emptyLogInst, 10); err != nil || txt != "" {
+		t.Errorf("readTailLog(empty) = %q, %v", txt, err)
+	}
+
+	// writeBSONDoc marshal error & StreamArchiveFile empty file
+	if err := writeBSONDoc(io.Discard, make(chan int)); err == nil {
+		t.Error("writeBSONDoc(chan) must fail")
+	}
+	emptyArch := filepath.Join(t.TempDir(), "empty.archive")
+	_ = os.WriteFile(emptyArch, nil, 0o600)
+	if _, err := ReadArchiveFile(emptyArch); err == nil {
+		t.Error("ReadArchiveFile(empty) must fail")
+	}
+
+	// hasMongoCode with mongo.ServerError (WriteException)
+	wex := mongo.WriteException{WriteErrors: []mongo.WriteError{{Code: 11000, Message: "dup"}}}
+	if !hasMongoCode(wex, 11000) || hasMongoCode(wex, 999) {
+		t.Error("hasMongoCode(WriteException) mismatch")
+	}
+
+	// readFileBounded truncation tail offset (size > limit) and StreamArchiveFile 1-byte file
+	bigLog := filepath.Join(t.TempDir(), "big.log")
+	_ = os.WriteFile(bigLog, []byte("0123456789abcdef"), 0o600)
+	tailBytes, err := readFileBounded(bigLog, 6)
+	if err != nil || string(tailBytes) != "abcdef" {
+		t.Errorf("readFileBounded(limit=6) = %q, %v", tailBytes, err)
+	}
+	oneByteArch := filepath.Join(t.TempDir(), "one.archive")
+	_ = os.WriteFile(oneByteArch, []byte{0x01}, 0o600)
+	if _, err := ReadArchiveFile(oneByteArch); err == nil {
+		t.Error("1-byte archive must fail")
+	}
+
+	// checkMongoUpgradePath pre-release in toVersion & negative/non-numeric SupportsMongoDBVersion
+	if err := checkMongoUpgradePath("8.0.1", "8.0.2-rc0"); err == nil {
+		t.Error("pre-release toVersion must fail")
+	}
+	for _, badVer := range []string{"8.0.-1", "8.0.abc"} {
+		if SupportsMongoDBVersion(badVer) {
+			t.Errorf("SupportsMongoDBVersion(%q) must be false", badVer)
+		}
+	}
+
+	// PrepareClone failure in writeInstanceConfig and saveAdminPassword
+	iCloneCfgFail, _ := testInstance(t)
+	_ = os.MkdirAll(filepath.Join(iCloneCfgFail.StateDir, "mongod.conf", "sub"), 0o755)
+	if _, err := (&module{client: &fakeClient{}, proc: &fakeProc{}, pollInterval: time.Millisecond}).PrepareClone(ctx, &pb.InstanceRequest{Instance: iCloneCfgFail}); status.Code(err) != codes.Internal {
+		t.Errorf("PrepareClone(bad conf target) = %v", status.Code(err))
+	}
+	iClonePWFail, _ := testInstance(t)
+	_ = os.MkdirAll(filepath.Join(iClonePWFail.DataDir, adminPasswordFile, "sub"), 0o755)
+	if _, err := (&module{client: &fakeClient{}, proc: &fakeProc{}, pollInterval: time.Millisecond}).PrepareClone(ctx, &pb.InstanceRequest{Instance: iClonePWFail}); status.Code(err) != codes.Internal {
+		t.Errorf("PrepareClone(bad admin.pw target) = %v", status.Code(err))
+	}
+	// runTransient writeAtomicMode failure (mongod.init.conf is dir) & ensureInstanceDirs failure
+	iInitConfDir, _ := testInstance(t)
+	_ = os.MkdirAll(filepath.Join(iInitConfDir.StateDir, "mongod.init.conf", "sub"), 0o755)
+	if err := zero.runTransient(ctx, iInitConfDir, configMode{authDisabled: true}, "", "", nil); err == nil {
+		t.Error("runTransient with dir mongod.init.conf must fail")
+	}
+	if err := zero.runTransient(ctx, &pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir()}, configMode{authDisabled: true}, "", "", nil); err == nil {
+		t.Error("runTransient with file DataDir must fail")
+	}
+	badRunKeyState := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(badRunKeyState, "keyfile", "sub"), 0o755)
+	if err := zero.runTransient(ctx, &pb.InstanceSpec{DataDir: t.TempDir(), StateDir: badRunKeyState}, configMode{}, "", "", nil); err == nil {
+		t.Error("runTransient with dir keyfile must fail")
+	}
+	badLogState := t.TempDir()
+	_ = os.WriteFile(filepath.Join(badLogState, "log"), []byte("not a dir"), 0o600)
+	if err := zero.ensureInstanceDirs(&pb.InstanceSpec{DataDir: t.TempDir(), StateDir: badLogState}); err == nil {
+		t.Error("ensureInstanceDirs with file log path must fail")
+	}
+
+	// runTransient: start error, ping timeout -> forceKill, non-zero exit without clean log
+	if err := (&module{client: &fakeClient{}, proc: &fakeProc{startErr: errors.New("exec fail")}}).runTransient(ctx, inst, configMode{authDisabled: true}, "", "", nil); err == nil {
+		t.Error("runTransient startErr must fail")
+	}
+	bp := &blockingProcRunner{}
+	mTimeout := &module{client: &fakeClient{pingErr: errors.New("not ready")}, proc: bp, transientTimeout: 15 * time.Millisecond, pollInterval: 2 * time.Millisecond}
+	if err := mTimeout.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", nil); err == nil || !bp.last.killed.Load() {
+		t.Errorf("runTransient timeout = %v, killed=%v", err, bp.last != nil && bp.last.killed.Load())
+	}
+	_ = os.Remove(filepath.Join(inst.StateDir, "log", "mongod.log"))
+	mBadExit := &module{client: &fakeClient{}, proc: &fakeProc{waitErr: errors.New("exit 2")}, pollInterval: time.Millisecond}
+	if err := mBadExit.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", func(_ context.Context, port int) (mongoTarget, error) {
+		return mongoTarget{Host: "127.0.0.1", Port: port}, nil
+	}); err == nil || !strings.Contains(err.Error(), "transient mongod exit") {
+		t.Errorf("runTransient unclean exit = %v", err)
 	}
 }

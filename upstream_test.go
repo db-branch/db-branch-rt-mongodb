@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -234,5 +236,177 @@ func TestCatalog_サポート中のシリーズと有効なSHA256を返す(t *te
 		if !seenSeries[s] {
 			t.Errorf("catalog missing supported series %s", s)
 		}
+	}
+}
+
+type errSeeker struct{}
+
+func (errSeeker) Read([]byte) (int, error)   { return 0, io.EOF }
+func (errSeeker) Seek(int64, int) (int64, error) { return 0, errors.New("seek boom") }
+
+func TestUpstream_PGP鍵ピン留めとフィード選択と異常系を網羅する(t *testing.T) {
+	if got := primaryFingerprint(nil); got != "" {
+		t.Errorf("primaryFingerprint(nil) = %q", got)
+	}
+	if got := mongoSeriesOf("8"); got != "" {
+		t.Errorf("mongoSeriesOf(8) = %q", got)
+	}
+	if _, err := loadPinnedKeyring(nil, nil); err == nil {
+		t.Error("empty keyring list must fail")
+	}
+	if _, err := loadPinnedKeyring([][]byte{[]byte("not-pgp")}, []string{"ABC"}); err == nil {
+		t.Error("corrupt armor must fail")
+	}
+	if _, err := loadPinnedKeyring([][]byte{mongo70KeyAsc}, []string{strings.Repeat("0", 40)}); err == nil {
+		t.Error("fingerprint mismatch must fail")
+	}
+	if _, err := loadPinnedKeyring([][]byte{mongo70KeyAsc}, nil); err == nil {
+		t.Error("unexpected key without allowlist must fail")
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	created := now.Add(-10 * 24 * time.Hour)
+	k, fpr := generateTestPGPKey(t, "k", created, 3600) // expired 10d ago + 1h
+	sig := detachSignArmoredTest(t, k, []byte("ok"), created.Add(30*time.Minute))
+	if gotFpr, err := VerifyDetachedArmored(openpgp.EntityList{k}, []string{fpr}, bytes.NewReader([]byte("ok")), sig); err != nil || gotFpr != fpr {
+		t.Fatalf("historical signature on expired key failed: %q, %v", gotFpr, err)
+	}
+	if _, err := VerifyDetachedArmored(openpgp.EntityList{k}, []string{fpr}, errSeeker{}, sig); err == nil {
+		t.Error("seek error must fail")
+	}
+	if _, err := signatureCreationTime([]byte("plain text")); err == nil {
+		t.Error("non-armored signature must fail")
+	}
+	var badPkt bytes.Buffer
+	aw, _ := armor.Encode(&badPkt, openpgp.SignatureType, nil)
+	_, _ = aw.Write([]byte{0xff, 0x00})
+	_ = aw.Close()
+	if _, err := signatureCreationTime(badPkt.Bytes()); err == nil {
+		t.Error("invalid signature packet must fail")
+	}
+
+	// decodeMongoFeed & selectMongoDownload edge cases
+	if _, _, err := decodeMongoFeed(strings.NewReader("{bad")); err == nil {
+		t.Error("bad feed JSON must fail")
+	}
+	if dls, _, err := decodeMongoFeed(strings.NewReader(`{"versions":[{"version":"8.0.38","downloads":[{"edition":"enterprise","arch":"x86_64","target":"ubuntu2404","archive":{"url":"https://x/a.tgz"}},{"edition":"targeted","arch":"x86_64","target":"ubuntu2404","archive":{"url":"https://x/a.zip"}},{"edition":"targeted","arch":"s390x","target":"ubuntu2404","archive":{"url":"https://x/a.tgz"}}]}]}`)); err != nil || len(dls) != 0 {
+		t.Errorf("unsupported downloads should be filtered out: %+v, %v", dls, err)
+	}
+	for _, distro := range []string{"ubuntu-26.04", "debian-12"} {
+		if len(mongoTargetCandidates(distro)) == 0 {
+			t.Errorf("empty targets for %s", distro)
+		}
+	}
+	if mongoTargetCandidates("") != nil {
+		t.Error("empty distro must return nil")
+	}
+	if _, ok := selectMongoDownload(nil, "amd64", "ubuntu-24.04"); ok {
+		t.Error("empty download list must return ok=false")
+	}
+	if compareVersions("8.0", "8.0.1") >= 0 || compareVersions("8.0.1", "8.0") <= 0 || compareVersions("8.0.1", "8.0.1-rc0") <= 0 || compareVersions("8.0.1", "8.0.1") != 0 {
+		t.Error("compareVersions ordering mismatch")
+	}
+
+	// VerifyRelease / verifyDownload HTTP error & mismatch branches
+	var mode string
+	srv := startMockUpstreamServer(t, func(srvURL string, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/full.json":
+			switch mode {
+			case "http500":
+				http.Error(w, "boom", http.StatusInternalServerError)
+			case "badjson":
+				_, _ = io.WriteString(w, "{bad")
+			case "httpurl":
+				_, _ = io.WriteString(w, `{"versions":[{"version":"8.0.38","downloads":[{"edition":"targeted","arch":"x86_64","target":"ubuntu2404","archive":{"url":"http://example.invalid/m.tgz"}}]}]}`)
+			case "noplatform":
+				_, _ = io.WriteString(w, `{"versions":[{"version":"8.0.38","downloads":[{"edition":"targeted","arch":"x86_64","target":"debian12","archive":{"url":"https://example.invalid/m.tgz"}}]}]}`)
+			default:
+				_, _ = io.WriteString(w, `{"versions":[{"version":"8.0.38","downloads":[{"edition":"targeted","arch":"x86_64","target":"ubuntu2404","archive":{"url":"`+srvURL+`/m.tgz"}}]}]}`)
+			}
+		case "/m.tgz.sig":
+			if mode == "sig500" {
+				http.Error(w, "sig boom", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write(sig)
+		case "/m.tgz":
+			switch mode {
+			case "tar500":
+				http.Error(w, "tar boom", http.StatusInternalServerError)
+			case "trunc":
+				w.Header().Set("Content-Length", "100")
+				_, _ = w.Write([]byte("short"))
+			default:
+				_, _ = w.Write([]byte("ok"))
+			}
+		}
+	})
+
+	v := &upstreamVerifier{
+		FeedURL:            srv.URL + "/full.json",
+		HTTP:               srv.Client(),
+		Keyring:            openpgp.EntityList{k},
+		SeriesFingerprints: map[string]string{"8.0": fpr},
+	}
+	if _, err := v.VerifyRelease(context.Background(), "8.0.38", "386/ubuntu-24.04"); err == nil {
+		t.Error("unsupported arch must fail")
+	}
+	for _, m := range []string{"http500", "badjson", "noplatform", "httpurl", "sig500", "tar500", "trunc"} {
+		mode = m
+		if _, err := v.VerifyRelease(context.Background(), "8.0.38", "amd64/ubuntu-24.04"); err == nil {
+			t.Errorf("mode %q should fail VerifyRelease", m)
+		}
+	}
+	mode = "ok"
+	v.SeriesFingerprints = map[string]string{}
+	if _, err := v.VerifyRelease(context.Background(), "8.0.38", "amd64/ubuntu-24.04"); err == nil {
+		t.Error("missing series fingerprint must fail")
+	}
+	v.SeriesFingerprints = map[string]string{"8.0": fpr}
+	// Hijacked truncated stream mid-body triggers io.Copy error
+	hijackSrv := startMockUpstreamServer(t, func(srvURL string, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/full.json":
+			_, _ = io.WriteString(w, `{"versions":[{"version":"8.0.38","downloads":[{"edition":"targeted","arch":"x86_64","target":"ubuntu2404","archive":{"url":"`+srvURL+`/m.tgz"}}]}]}`)
+		case "/m.tgz.sig":
+			_, _ = w.Write(sig)
+		case "/m.tgz":
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, buf, err := hj.Hijack()
+				if err == nil {
+					_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npart")
+					_ = buf.Flush()
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, "no hijack", http.StatusInternalServerError)
+		}
+	})
+	vh := &upstreamVerifier{
+		FeedURL:            hijackSrv.URL + "/full.json",
+		HTTP:               hijackSrv.Client(),
+		Keyring:            openpgp.EntityList{k},
+		SeriesFingerprints: map[string]string{"8.0": fpr},
+	}
+	if _, err := vh.VerifyRelease(context.Background(), "8.0.38", "amd64/ubuntu-24.04"); err == nil {
+		t.Error("mid-body hijacked connection close must fail")
+	}
+
+	// Bad URL syntax / unreachable URLs in VerifyRelease and verifyDownload
+	vBadURL := &upstreamVerifier{FeedURL: "https://[::1", HTTP: srv.Client(), Keyring: openpgp.EntityList{k}, SeriesFingerprints: map[string]string{"8.0": fpr}}
+	if _, err := vBadURL.VerifyRelease(context.Background(), "8.0.38", "amd64/ubuntu-24.04"); err == nil {
+		t.Error("invalid feed URL syntax must fail")
+	}
+	if _, err := vh.verifyDownload(context.Background(), "8.0.38", "amd64/ubuntu-24.04", mongoFeedDownload{
+		Archive: mongoFeedArchive{URL: "https://[::1/m.tgz"},
+	}); err == nil {
+		t.Error("invalid tarball URL syntax must fail")
+	}
+	if _, err := vh.verifyDownload(context.Background(), "8.0.38", "amd64/ubuntu-24.04", mongoFeedDownload{
+		Archive: mongoFeedArchive{URL: "https://127.0.0.1:1/m.tgz"},
+	}); err == nil {
+		t.Error("unreachable sig URL must fail")
 	}
 }
