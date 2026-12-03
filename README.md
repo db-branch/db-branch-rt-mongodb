@@ -61,52 +61,64 @@ Expired upstream public keys signed in the past are accepted only when the signa
    - Authentication (`authorization: enabled`) and internal `keyFile` are enforced in both modes (`javascriptEnabled: false`).
    - Per-branch non-admin accounts receive `readWriteAnyDatabase` and `dbAdminAnyDatabase` on `admin` (without `userAdminAnyDatabase` or `root`).
    - `PrepareClone` revokes non-admin users inherited from parent checkpoints before `CreateUser` issues the clone's dedicated credentials.
-4. **Networking (`mongodb://`)**: Instances listen via TCP (`127.0.0.1` or configured `Bind` address). UNIX domain sockets are disabled (`net.unixDomainSocket.enabled: false`) so unprivileged `db-branch-rt-mongodb` works cleanly under `db-branch`'s systemd sandbox regardless of parent `/run/db-branch-rt` permissions or `sun_path` length limits.
+4. **Networking (`mongodb://`)**: Instances listen via TCP (`127.0.0.1` or configured `Bind` address). UNIX domain sockets stay disabled (`net.unixDomainSocket.enabled: false`) to avoid the Linux `sun_path` 107-byte limit on `/run/db-branch-rt/mongodb/<id>/mongodb-<port>.sock` (where `<id>` can be up to 63 characters, reaching 108+ bytes) and because all MongoDB clients and internal control-plane calls connect via TCP with `?authSource=admin&directConnection=true`.
 5. **Same-series upgrades**: `CheckUpgradePath` / `CheckUpgrade` / `StartUpgraded` support minor/patch upgrades within the same series (`7.0.x -> 7.0.y`, `8.0.x -> 8.0.y`, `9.0.x -> 9.0.y`) and reject cross-series jumps or downgrades (such as `8.0.x -> 8.3.y` or `8.0.x -> 9.0.y`) with `FAILED_PRECONDITION`.
 6. **Source dump & replace (`base refresh`)**: `DumpSource` validates hosts and rejects system databases (`admin`, `local`, `config`). `Load` drops target databases present in the archive before recreating collections (including capped/options), views, indexes, and documents in batches so refreshes are idempotent. Connects over plaintext TCP without TLS (use only over localhost, VPN, or private networks).
 
-## Usage with `db-branch`
+## Usage with `db-branch` (Single-Node & Cluster)
 
-### 1. Install module and MongoDB runtime
+Requires `db-branch` `v0.4.6+` for cluster-wide synchronized module installation (Raft Protocol 35), `FormatDSN` URL wiring (`?authSource=admin&directConnection=true`), and `/run/db-branch-rt` parent directory permissions.
+
+### 1. Install module and MongoDB runtimes across the cluster
+
+Running `module install` on the cluster leader (or any node via API) verifies the Ed25519 signature and archive digests, distributes the module archive to all nodes (including heterogeneous `amd64`/`arm64` clusters), and restarts agents automatically:
 
 ```bash
-# Install the signed module release (when published)
+# Install the signed module release across the cluster (when published)
 sudo db-branch module install github.com/db-branch/db-branch-rt-mongodb@v<version> \
   --trust-key sha256:<fingerprint>
 
-# Install pinned MongoDB Community versions
-sudo db-branch runtime install mongodb 8.0.38
-sudo db-branch runtime install mongodb 8.0.37
-sudo db-branch runtime install mongodb 7.0.48
+# Verify every node loaded the exact same module version
+db-branch module list
+
+# Install pinned MongoDB Community versions (fetched once by the leader and synced to all nodes)
+db-branch runtime install mongodb@8.0.38
+db-branch runtime install mongodb@8.0.37
+db-branch runtime install mongodb@7.0.48
 ```
 
-For local development without a signed release manifest, place the module binary and `manifest.json` under `/usr/lib/db-branch/runtimes/mongodb/` and enable `allow_unsigned_runtimes = true` in `/etc/db-branch/config.toml`.
+For local development without a signed release manifest, place the module binary and `manifest.json` under `/usr/lib/db-branch/runtimes/mongodb/` on each node and enable `allow_unsigned_runtimes = true` in `/etc/db-branch/config.toml`.
 
-### 2. Create base, take branches, connect with `mongosh`
+### 2. Create bases, replicate, branch, and connect with `mongosh`
 
 ```bash
-# Create an empty base
-db-branch base init mongo-dev --engine mongodb --version 8.0.38
+# Create an empty base (replicated to all cluster nodes by default)
+db-branch base create mongo-dev --runtime mongodb@8.0.38
 
-# Or create and load a base from an existing MongoDB server
-db-branch base create mongo-prod-copy --engine mongodb --version 8.0.38 \
-  --source-host 10.0.0.10 --source-port 27017 \
-  --source-user backup --source-password '...' --source-db shop
+# Configure and run scheduled refresh from an existing MongoDB source
+DB_BRANCH_SOURCE_PASSWORD='...' db-branch base refresh set mongo-dev \
+  --host 10.0.0.10 --port 27017 --user backup --databases shop --every 24h
+db-branch base refresh run mongo-dev
 
-# Branch from the base (returns per-branch URI and credentials)
+# Control which nodes hold ZFS snapshot replicas of a base
+db-branch base replicas mongo-dev all
+
+# Branch from the base (optionally pin to a specific cluster node)
 db-branch branch create feat-checkout --base mongo-dev
+db-branch branch create feat-worker --base mongo-dev --node node2
 
-# Connect using mongosh (URI uses ?authSource=admin&directConnection=true)
-db-branch branch connect feat-checkout
-# Example returned URI:
-#   mongodb://<user>:<password>@127.0.0.1:<port>/?authSource=admin&directConnection=true
-mongosh "mongodb://<user>:<password>@127.0.0.1:<port>/shop?authSource=admin&directConnection=true"
-
-# Refresh base from source dump
-db-branch base refresh mongo-prod-copy
+# Inspect connection details or print the exact URI (?authSource=admin&directConnection=true)
+db-branch connect feat-checkout --reveal
+db-branch branch dsn feat-checkout
+# Example URI:
+#   mongodb://<user>:<password>@<node-host>:<port>/?authSource=admin&directConnection=true
+mongosh "$(db-branch branch dsn feat-checkout)"
 
 # Upgrade a branch within the same minor/major series (e.g. 8.0.37 -> 8.0.38)
-db-branch branch upgrade feat-legacy --to 8.0.38
+db-branch branch upgrade feat-legacy --runtime mongodb@8.0.38
+
+# Recreate a lost branch onto another surviving node after failover
+db-branch branch recreate feat-worker --node node3
 ```
 
 ## Layout

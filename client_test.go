@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -366,5 +367,409 @@ func TestDriverClient_実ドライバ経由で制御コマンドとDumpLoadを�
 		if !slices.Contains(gotSeen, want) {
 			t.Errorf("expected command %q in %v", want, gotSeen)
 		}
+	}
+}
+
+func TestDriverClient_失敗経路とリトライと大容量バッチを検証する(t *testing.T) {
+	// Endpoint socket & default host
+	if ep := (mongoTarget{Socket: "/run/m.sock"}).Endpoint(); ep != "/run/m.sock" {
+		t.Errorf("socket Endpoint = %q", ep)
+	}
+	if ep := (mongoTarget{Port: 27017}).Endpoint(); ep != "127.0.0.1:27017" {
+		t.Errorf("default host Endpoint = %q", ep)
+	}
+
+	// buildCreateCollectionCmd strips reserved keys
+	cmd := buildCreateCollectionCmd("orders", bson.D{
+		{Key: "create", Value: "old"},
+		{Key: "idIndex", Value: true},
+		{Key: "info", Value: "x"},
+		{Key: "name", Value: "orders"},
+		{Key: "capped", Value: true},
+	})
+	if len(cmd) != 2 || cmd[1].Key != "capped" {
+		t.Errorf("buildCreateCollectionCmd = %+v", cmd)
+	}
+
+	var (
+		mu             sync.Mutex
+		initTries      int
+		helloPrimaryIn int
+		updatedUsers   []string
+		insertBatches  []int
+		failCmd        string
+	)
+	addr := startFakeMongoOPMsg(t, func(cmdName string, doc bson.Raw) bson.D {
+		mu.Lock()
+		fc := failCmd
+		mu.Unlock()
+		if fc == cmdName {
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "forced failure " + cmdName}, {Key: "code", Value: int32(99)}}
+		}
+		switch cmdName {
+		case "hello", "isMaster":
+			mu.Lock()
+			helloPrimaryIn++
+			primary := helloPrimaryIn > 2
+			mu.Unlock()
+			return bson.D{
+				{Key: "isWritablePrimary", Value: primary},
+				{Key: "maxWireVersion", Value: int32(25)},
+				{Key: "minWireVersion", Value: int32(0)},
+				{Key: "maxBsonObjectSize", Value: int32(16777216)},
+				{Key: "maxMessageSizeBytes", Value: int32(48000000)},
+				{Key: "maxWriteBatchSize", Value: int32(100000)},
+				{Key: "ok", Value: 1.0},
+			}
+		case "replSetInitiate":
+			mu.Lock()
+			initTries++
+			tries := initTries
+			mu.Unlock()
+			if tries == 1 {
+				return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "not yet"}, {Key: "code", Value: int32(93)}}
+			}
+			return bson.D{{Key: "ok", Value: 1.0}}
+		case "createUser":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "User already exists"}, {Key: "code", Value: int32(51003)}}
+		case "updateUser":
+			u, _ := doc.Lookup("updateUser").StringValueOK()
+			mu.Lock()
+			updatedUsers = append(updatedUsers, u)
+			mu.Unlock()
+			return bson.D{{Key: "ok", Value: 1.0}}
+		case "usersInfo":
+			return bson.D{
+				{Key: "users", Value: bson.A{
+					bson.D{{Key: "user", Value: "ghost"}, {Key: "db", Value: ""}},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "dropUser":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "UserNotFound"}, {Key: "code", Value: int32(11)}}
+		case "fsyncUnlock":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "fsyncUnlock called when not locked"}}
+		case "shutdown":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "unauthorized"}, {Key: "code", Value: int32(13)}}
+		case "listDatabases":
+			return bson.D{
+				{Key: "databases", Value: bson.A{
+					bson.D{{Key: "name", Value: "admin"}},
+					bson.D{{Key: "name", Value: "local"}},
+					bson.D{{Key: "name", Value: "shop"}},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "listCollections":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{
+						bson.D{{Key: "name", Value: "system.views"}, {Key: "type", Value: "collection"}},
+						bson.D{{Key: "name", Value: "v"}, {Key: "type", Value: "view"}, {Key: "options", Value: bson.D{{Key: "viewOn", Value: "orders"}}}},
+					}},
+					{Key: "id", Value: int64(0)},
+					{Key: "ns", Value: "shop.$cmd"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "create":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "NamespaceExists"}, {Key: "code", Value: int32(48)}}
+		case "insert":
+			var ins struct {
+				Documents []bson.Raw `bson:"documents"`
+			}
+			if bson.Unmarshal(doc, &ins) == nil {
+				mu.Lock()
+				insertBatches = append(insertBatches, len(ins.Documents))
+				mu.Unlock()
+			}
+			return bson.D{{Key: "n", Value: int32(1)}, {Key: "ok", Value: 1.0}}
+		default:
+			return bson.D{{Key: "ok", Value: 1.0}}
+		}
+	})
+
+	host, portStr, _ := net.SplitHostPort(addr)
+	var port int
+	for _, ch := range portStr {
+		port = port*10 + int(ch-'0')
+	}
+	cli := &DriverClient{Timeout: 2 * time.Second, PollInterval: 2 * time.Millisecond}
+	ctx := context.Background()
+	target := mongoTarget{Host: host, Port: port}
+
+	// InitReplSet retries once and waits for writable primary
+	if err := cli.InitReplSet(ctx, target, "rs-retry", addr); err != nil {
+		t.Fatalf("InitReplSet retry: %v", err)
+	}
+	// CreateUser falls back to updateUser on AlreadyExists (51003)
+	if err := cli.CreateUser(ctx, target, "u1", "pw1"); err != nil {
+		t.Fatalf("CreateUser(updateUser): %v", err)
+	}
+	if !slices.Equal(updatedUsers, []string{"u1"}) {
+		t.Fatalf("updatedUsers = %v, want [u1]", updatedUsers)
+	}
+	// DropNonAdminUsers ignores UserNotFound (code 11) and defaults empty db to admin
+	if err := cli.DropNonAdminUsers(ctx, target, adminUser); err != nil {
+		t.Fatalf("DropNonAdminUsers(not found): %v", err)
+	}
+	// FsyncUnlock ignores "not locked"
+	if err := cli.FsyncUnlock(ctx, target); err != nil {
+		t.Fatalf("FsyncUnlock(not locked): %v", err)
+	}
+	// Shutdown returns non-shutdown command error
+	if err := cli.Shutdown(ctx, target); err == nil {
+		t.Error("Shutdown unauthorized error must propagate")
+	}
+
+	// DumpArchive with dbs=nil lists databases, skips system.* and views
+	dumpPath := filepath.Join(t.TempDir(), "all.archive.gz")
+	if err := cli.DumpArchive(ctx, target, nil, dumpPath, true); err != nil {
+		t.Fatalf("DumpArchive(nil dbs): %v", err)
+	}
+
+	// LoadArchive with >500 docs triggers batchSize flush and ignores NamespaceExists on create
+	bigArch := &Archive{
+		Header: ArchiveHeader{Version: "0.1"},
+		Collections: []ArchiveCollection{
+			{DB: "admin", Collection: "skip"},
+			{DB: "shop", Collection: "system.skip"},
+			{DB: "shop", Collection: "items", Metadata: `{"options":{},"indexes":[{"v":2,"key":{"k":1},"name":"k_1"}]}`},
+		},
+	}
+	for i := 0; i < 505; i++ {
+		bigArch.Collections[2].Docs = append(bigArch.Collections[2].Docs, mustMarshalRaw(t, bson.D{{Key: "_id", Value: int32(i)}, {Key: "k", Value: int32(i)}}))
+	}
+	bigPath := filepath.Join(t.TempDir(), "big.archive")
+	if err := WriteArchiveFile(bigPath, bigArch, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.LoadArchive(ctx, target, bigPath); err != nil {
+		t.Fatalf("LoadArchive(505 docs): %v", err)
+	}
+	if !slices.Equal(insertBatches, []int{500, 5}) {
+		t.Fatalf("insertBatches = %v, want [500 5]", insertBatches)
+	}
+
+	// Failure cases: InitReplSet timeout, usersInfo fail, listDatabases fail, LoadArchive drop/insert/createIndexes fail
+	setFail := func(c string) {
+		mu.Lock()
+		failCmd = c
+		mu.Unlock()
+	}
+	setFail("replSetInitiate")
+	tctx, cancel := context.WithTimeout(ctx, 25*time.Millisecond)
+	defer cancel()
+	if err := cli.InitReplSet(tctx, target, "rs-fail", addr); err == nil {
+		t.Error("InitReplSet timeout must fail")
+	}
+	for _, cmdName := range []string{"usersInfo", "listDatabases", "listCollections"} {
+		setFail(cmdName)
+		switch cmdName {
+		case "usersInfo":
+			if err := cli.DropNonAdminUsers(ctx, target, adminUser); err == nil {
+				t.Errorf("%s error must fail", cmdName)
+			}
+		default:
+			if err := cli.DumpArchive(ctx, target, nil, filepath.Join(t.TempDir(), "x.gz"), true); err == nil {
+				t.Errorf("%s error must fail DumpArchive", cmdName)
+			}
+		}
+	}
+	for _, cmdName := range []string{"dropDatabase", "insert", "createIndexes"} {
+		setFail(cmdName)
+		if err := cli.LoadArchive(ctx, target, bigPath); err == nil {
+			t.Errorf("%s error must fail LoadArchive", cmdName)
+		}
+	}
+	for _, cmdName := range []string{"hello", "aggregate"} {
+		setFail(cmdName)
+		switch cmdName {
+		case "hello":
+			if _, err := cli.Hello(ctx, target); err == nil {
+				t.Error("Hello error must fail")
+			}
+		case "aggregate":
+			if _, err := cli.HasLocalReplSet(ctx, target); err == nil {
+				t.Error("HasLocalReplSet error must fail")
+			}
+		}
+	}
+	setFail("")
+
+	// Verify DumpArchive failures in listIndexes / find and LoadArchive failure on non-NamespaceExists create
+	addr2 := startFakeMongoOPMsg(t, func(cmdName string, _ bson.Raw) bson.D {
+		mu.Lock()
+		fc := failCmd
+		mu.Unlock()
+		if fc == cmdName {
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "forced " + cmdName}, {Key: "code", Value: int32(99)}}
+		}
+		switch cmdName {
+		case "hello", "isMaster":
+			return bson.D{
+				{Key: "isWritablePrimary", Value: true},
+				{Key: "maxWireVersion", Value: int32(25)},
+				{Key: "minWireVersion", Value: int32(0)},
+				{Key: "maxBsonObjectSize", Value: int32(16777216)},
+				{Key: "maxMessageSizeBytes", Value: int32(48000000)},
+				{Key: "maxWriteBatchSize", Value: int32(100000)},
+				{Key: "ok", Value: 1.0},
+			}
+		case "listCollections":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{
+						bson.D{{Key: "name", Value: "orders"}, {Key: "type", Value: "collection"}, {Key: "options", Value: bson.D{{Key: "capped", Value: true}, {Key: "size", Value: int64(4096)}}}},
+					}},
+					{Key: "id", Value: int64(0)},
+					{Key: "ns", Value: "shop.$cmd"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "listIndexes":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{
+						bson.D{{Key: "v", Value: int32(2)}, {Key: "key", Value: bson.D{{Key: "_id", Value: int32(1)}}}, {Key: "name", Value: "_id_"}},
+					}},
+					{Key: "id", Value: int64(0)},
+					{Key: "ns", Value: "shop.orders"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		default:
+			return bson.D{{Key: "ok", Value: 1.0}}
+		}
+	})
+	h2, p2Str, _ := net.SplitHostPort(addr2)
+	var p2 int
+	for _, ch := range p2Str {
+		p2 = p2*10 + int(ch-'0')
+	}
+	t2 := mongoTarget{Host: h2, Port: p2}
+	for _, cmdName := range []string{"listIndexes", "find"} {
+		setFail(cmdName)
+		if err := cli.DumpArchive(ctx, t2, []string{"shop"}, filepath.Join(t.TempDir(), "fail.gz"), true); err == nil {
+			t.Errorf("%s failure must fail DumpArchive", cmdName)
+		}
+	}
+	setFail("create")
+	if err := cli.LoadArchive(ctx, t2, bigPath); err == nil {
+		t.Error("non-NamespaceExists create error must fail LoadArchive")
+	}
+	setFail("")
+
+	// LoadArchive error on non-NamespaceExists create error and invalid metadata JSON
+	badCreatePath := filepath.Join(t.TempDir(), "badmeta.archive")
+	_ = WriteArchiveFile(badCreatePath, &Archive{
+		Header: ArchiveHeader{Version: "0.1"},
+		Collections: []ArchiveCollection{{
+			DB: "shop", Collection: "c1", Metadata: "{bad-extjson", Type: "collection",
+		}},
+	}, false)
+	if err := cli.LoadArchive(ctx, target, badCreatePath); err == nil {
+		t.Error("LoadArchive with bad metadata must fail")
+	}
+
+	// LoadArchive with empty collection that has custom index exercises trailing colOrder ensureIndexes
+	idxOnlyPath := filepath.Join(t.TempDir(), "idxonly.archive")
+	_ = WriteArchiveFile(idxOnlyPath, &Archive{
+		Header: ArchiveHeader{Version: "0.1"},
+		Collections: []ArchiveCollection{{
+			DB: "shop", Collection: "empty_idx",
+			Metadata: `{"options":{},"indexes":[{"v":2,"key":{"k":1},"name":"k_1"}]}`,
+			Type:     "collection",
+		}},
+	}, false)
+	setFail("createIndexes")
+	if err := cli.LoadArchive(ctx, t2, idxOnlyPath); err == nil {
+		t.Error("trailing colOrder createIndexes failure must fail")
+	}
+	setFail("")
+	if err := cli.LoadArchive(ctx, t2, idxOnlyPath); err != nil {
+		t.Fatalf("LoadArchive(idxOnly): %v", err)
+	}
+
+	// DumpArchive writeArchiveFileFunc failure (bad dst path) & withClient invalid endpoint & cursor getMore error
+	if err := cli.DumpArchive(ctx, mongoTarget{Host: "bad\x00host", Port: 27017}, []string{"shop"}, filepath.Join(t.TempDir(), "x.gz"), true); err == nil {
+		t.Error("invalid host in DumpArchive must fail")
+	}
+	fileAsDir := filepath.Join(t.TempDir(), "file")
+	_ = os.WriteFile(fileAsDir, []byte("x"), 0o600)
+	if err := cli.DumpArchive(ctx, t2, []string{"shop"}, filepath.Join(fileAsDir, "out.gz"), true); err == nil {
+		t.Error("DumpArchive to unwritable dstPath must fail")
+	}
+
+	// Cursor error on getMore & Hello transient error before writable primary
+	var helloErrOnce sync.Mutex
+	var helloCount int
+	addr3 := startFakeMongoOPMsg(t, func(cmdName string, _ bson.Raw) bson.D {
+		switch cmdName {
+		case "hello", "isMaster":
+			helloErrOnce.Lock()
+			helloCount++
+			c := helloCount
+			helloErrOnce.Unlock()
+			if c == 3 {
+				return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "transient hello"}, {Key: "code", Value: int32(11600)}}
+			}
+			return bson.D{
+				{Key: "isWritablePrimary", Value: true},
+				{Key: "maxWireVersion", Value: int32(25)},
+				{Key: "minWireVersion", Value: int32(0)},
+				{Key: "maxBsonObjectSize", Value: int32(16777216)},
+				{Key: "maxMessageSizeBytes", Value: int32(48000000)},
+				{Key: "maxWriteBatchSize", Value: int32(100000)},
+				{Key: "ok", Value: 1.0},
+			}
+		case "listCollections":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{
+						bson.D{{Key: "name", Value: "orders"}, {Key: "type", Value: "collection"}, {Key: "options", Value: bson.D{}}},
+					}},
+					{Key: "id", Value: int64(0)},
+					{Key: "ns", Value: "shop.$cmd"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "listIndexes":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{
+						bson.D{{Key: "v", Value: int32(2)}, {Key: "key", Value: bson.D{{Key: "_id", Value: int32(1)}}}, {Key: "name", Value: "_id_"}},
+					}},
+					{Key: "id", Value: int64(0)},
+					{Key: "ns", Value: "shop.orders"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "find":
+			return bson.D{
+				{Key: "cursor", Value: bson.D{
+					{Key: "firstBatch", Value: bson.A{bson.D{{Key: "_id", Value: int32(1)}}}},
+					{Key: "id", Value: int64(42)},
+					{Key: "ns", Value: "shop.orders"},
+				}},
+				{Key: "ok", Value: 1.0},
+			}
+		case "getMore":
+			return bson.D{{Key: "ok", Value: 0.0}, {Key: "errmsg", Value: "cursor killed"}, {Key: "code", Value: int32(237)}}
+		default:
+			return bson.D{{Key: "ok", Value: 1.0}}
+		}
+	})
+	h3, p3Str, _ := net.SplitHostPort(addr3)
+	var p3 int
+	for _, ch := range p3Str {
+		p3 = p3*10 + int(ch-'0')
+	}
+	t3 := mongoTarget{Host: h3, Port: p3}
+	if err := cli.InitReplSet(ctx, t3, "rs-hello-retry", addr3); err != nil {
+		t.Fatalf("InitReplSet with transient hello error: %v", err)
+	}
+	if err := cli.DumpArchive(ctx, t3, []string{"shop"}, filepath.Join(t.TempDir(), "getmore-fail.gz"), true); err == nil {
+		t.Error("DumpArchive getMore error must fail")
 	}
 }

@@ -144,4 +144,73 @@ func TestFormatMongoDSN_特殊文字をURLエンコードして返す(t *testing
 	if got != want {
 		t.Fatalf("DSN = %q, want %q", got, want)
 	}
+	if def := formatMongoDSN("", 27017, "u", "p"); def != "mongodb://u:p@127.0.0.1:27017/?authSource=admin&directConnection=true" {
+		t.Fatalf("default host DSN = %q", def)
+	}
+}
+
+func TestConfig_境界条件とファイル読書きエラーを検証する(t *testing.T) {
+	if got := replSetName(&pb.InstanceSpec{}); got != "rs0" {
+		t.Errorf("empty id replSetName = %q, want rs0", got)
+	}
+	if got := replSetName(&pb.InstanceSpec{Id: "a/b:c"}); got != "rs-a-b-c" {
+		t.Errorf("sanitized replSetName = %q, want rs-a-b-c", got)
+	}
+	if isStandaloneDataDir("") {
+		t.Error("empty dataDir must not be standalone")
+	}
+	if scrubSecret("abc", "") != "abc" {
+		t.Error("empty secret scrub must be no-op")
+	}
+
+	dir := t.TempDir()
+	directBin := filepath.Join(dir, "mongod")
+	_ = os.WriteFile(directBin, []byte("x"), 0o755)
+	if got := mongoBinary(dir); got != directBin {
+		t.Errorf("mongoBinary direct fallback = %q, want %q", got, directBin)
+	}
+	if got := mongoBinary(filepath.Join(dir, "missing")); !strings.HasSuffix(got, filepath.Join("bin", "mongod")) {
+		t.Errorf("mongoBinary missing default = %q", got)
+	}
+
+	cfg := renderMongoConfig(&pb.InstanceSpec{
+		Id:      "b1",
+		DataDir: "/data",
+		Bind:    "10.0.0.2",
+		Ports:   map[string]int32{"mongodb": 27017},
+		Extra:   []string{"bad\nline", "setParameter:", "  quiet: true"},
+	}, "/state", configMode{})
+	if !strings.Contains(cfg, `bindIp: "127.0.0.1,10.0.0.2"`) || strings.Contains(cfg, "bad\nline") || !strings.Contains(cfg, "setParameter:") {
+		t.Errorf("unexpected renderMongoConfig output:\n%s", cfg)
+	}
+
+	// writeAtomicMode failure: parent is file, target is non-empty directory
+	blocker := filepath.Join(dir, "file")
+	_ = os.WriteFile(blocker, []byte("x"), 0o600)
+	if err := writeAtomicMode(filepath.Join(blocker, "out"), []byte("x"), 0o600); err == nil {
+		t.Error("writeAtomicMode under file must fail")
+	}
+	nonEmptyDir := filepath.Join(dir, "nonempty")
+	_ = os.MkdirAll(filepath.Join(nonEmptyDir, "sub"), 0o755)
+	if err := writeAtomicMode(nonEmptyDir, []byte("x"), 0o600); err == nil {
+		t.Error("writeAtomicMode over non-empty dir must fail")
+	}
+	if err := saveAdminPassword(filepath.Join(blocker, "state"), "", "pw"); err == nil {
+		t.Error("saveAdminPassword with bad stateDir must fail")
+	}
+
+	// readFileBounded: empty file, directory, symlink
+	emptyFile := filepath.Join(dir, "empty")
+	_ = os.WriteFile(emptyFile, nil, 0o600)
+	if b, err := readFileBounded(emptyFile, 1024); err != nil || len(b) != 0 {
+		t.Errorf("readFileBounded(empty) = %v, %v", b, err)
+	}
+	if _, err := readFileBounded(dir, 1024); err == nil {
+		t.Error("readFileBounded(dir) must fail")
+	}
+	sym := filepath.Join(dir, "sym")
+	_ = os.Symlink(emptyFile, sym)
+	if _, err := readFileBounded(sym, 1024); err == nil {
+		t.Error("readFileBounded(symlink) must fail")
+	}
 }
