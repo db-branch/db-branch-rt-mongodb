@@ -169,25 +169,78 @@ func (m *module) writeInstanceConfig(i *pb.InstanceSpec, mode configMode) (strin
 	return cfgPath, nil
 }
 
-func (m *module) runTransient(ctx context.Context, i *pb.InstanceSpec, mode configMode, pingUser, pingPW string, fn func(ctx context.Context, port int) (stopTarget mongoTarget, err error)) error {
+func withCreds(t mongoTarget, user, pw string) mongoTarget {
+	t.User, t.Password = user, pw
+	return t
+}
+
+// transientSocketDir creates a private (0700) directory for the transient mongod's
+// UNIX socket. It prefers the instance run directory (then the state directory) and
+// falls back to the system temp directory when the socket path would exceed sun_path.
+func transientSocketDir(i *pb.InstanceSpec) (string, error) {
+	const sockName = "m.sock"
+	const maxSockPath = 100
+	for _, base := range []string{i.GetRunDir(), i.GetStateDir(), ""} {
+		if base != "" {
+			if _, err := os.Stat(base); err != nil {
+				continue
+			}
+			if len(base)+len("/.s0123456789/")+len(sockName) > maxSockPath {
+				continue
+			}
+		}
+		dir, err := os.MkdirTemp(base, ".s")
+		if err != nil {
+			continue
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			_ = os.RemoveAll(dir)
+			continue
+		}
+		return dir, nil
+	}
+	return "", errors.New("cannot create a private directory for the transient mongod socket")
+}
+
+// runTransient starts a short-lived mongod for setup work. A standalone start listens on a
+// private UNIX socket only. A replica-set start needs TCP (replSetInitiate checks the
+// member host), so it is refused unless authentication is enforced; callers create the
+// admin user first over the socket.
+func (m *module) runTransient(ctx context.Context, i *pb.InstanceSpec, mode configMode, pingUser, pingPW string, fn func(ctx context.Context, base mongoTarget) (stopTarget mongoTarget, err error)) error {
 	if err := m.ensureInstanceDirs(i); err != nil {
 		return err
+	}
+	replMode := !mode.standalone && !isStandaloneDataDir(i.GetDataDir())
+	if replMode && mode.authDisabled {
+		return errors.New("refusing to start a transient replica-set mongod on TCP without authentication")
 	}
 	if !mode.authDisabled {
 		if err := ensureKeyFile(i.GetStateDir()); err != nil {
 			return err
 		}
 	}
-	port := mode.portOverride
-	if port == 0 {
-		var err error
-		port, err = pickFreePort()
+	var base mongoTarget
+	if replMode {
+		port := mode.portOverride
+		if port == 0 {
+			var err error
+			port, err = pickFreePort()
+			if err != nil {
+				return err
+			}
+		}
+		mode.portOverride = port
+		mode.bindLocalOnly = true
+		base = mongoTarget{Host: "127.0.0.1", Port: port}
+	} else {
+		dir, err := transientSocketDir(i)
 		if err != nil {
 			return err
 		}
+		defer os.RemoveAll(dir)
+		mode.socketPath = filepath.Join(dir, "m.sock")
+		base = mongoTarget{Socket: mode.socketPath}
 	}
-	mode.portOverride = port
-	mode.bindLocalOnly = true
 
 	initConf := filepath.Join(i.GetStateDir(), "mongod.init.conf")
 	if err := writeAtomicMode(initConf, []byte(renderMongoConfig(i, i.GetStateDir(), mode)), 0o640); err != nil {
@@ -216,7 +269,7 @@ func (m *module) runTransient(ctx context.Context, i *pb.InstanceSpec, mode conf
 		}
 	}
 
-	pingTarget := mongoTarget{Host: "127.0.0.1", Port: port, User: pingUser, Password: pingPW}
+	pingTarget := withCreds(base, pingUser, pingPW)
 	for {
 		if err := m.getClient().Ping(tctx, pingTarget); err == nil {
 			break
@@ -233,7 +286,7 @@ func (m *module) runTransient(ctx context.Context, i *pb.InstanceSpec, mode conf
 		}
 	}
 
-	stopTarget, fnErr := fn(tctx, port)
+	stopTarget, fnErr := fn(tctx, base)
 	if fnErr != nil {
 		forceKill()
 		return fnErr
@@ -277,20 +330,30 @@ func (m *module) Initialize(ctx context.Context, r *pb.InstanceRequest) (*pb.Emp
 	if !standalone && port == 0 {
 		return nil, status.Error(codes.InvalidArgument, "no mongodb port was allocated")
 	}
-	if err := m.runTransient(ctx, i, configMode{standalone: standalone, portOverride: port}, "", "", func(ctx context.Context, p int) (mongoTarget, error) {
-		tNoAuth := mongoTarget{Host: "127.0.0.1", Port: p}
-		if !standalone {
-			memberHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
-			if err := m.getClient().InitReplSet(ctx, tNoAuth, replSetName(i), memberHost); err != nil {
-				return tNoAuth, fmt.Errorf("init replica set %s: %w", i.GetId(), err)
-			}
+	// Stage 1 creates the admin user. While no user exists MongoDB's localhost exception
+	// lets any local client create the first user, so this start listens on a private
+	// UNIX socket only.
+	if err := m.runTransient(ctx, i, configMode{standalone: true}, "", "", func(ctx context.Context, base mongoTarget) (mongoTarget, error) {
+		if err := m.getClient().EnsureAdmin(ctx, base, adminUser, pw); err != nil {
+			return base, fmt.Errorf("create internal admin %s: %w", i.GetId(), err)
 		}
-		if err := m.getClient().EnsureAdmin(ctx, tNoAuth, adminUser, pw); err != nil {
-			return tNoAuth, fmt.Errorf("create internal admin %s: %w", i.GetId(), err)
-		}
-		return mongoTarget{Host: "127.0.0.1", Port: p, User: adminUser, Password: pw}, nil
+		return withCreds(base, adminUser, pw), nil
 	}); err != nil {
 		return nil, internal(err)
+	}
+	// Stage 2 initiates the replica set. It needs TCP (the member host is 127.0.0.1:<port>,
+	// the same as the regular start), but the admin exists and authorization is enforced.
+	if !standalone {
+		if err := m.runTransient(ctx, i, configMode{portOverride: port}, adminUser, pw, func(ctx context.Context, base mongoTarget) (mongoTarget, error) {
+			t := withCreds(base, adminUser, pw)
+			memberHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(base.Port))
+			if err := m.getClient().InitReplSet(ctx, t, replSetName(i), memberHost); err != nil {
+				return t, fmt.Errorf("init replica set %s: %w", i.GetId(), err)
+			}
+			return t, nil
+		}); err != nil {
+			return nil, internal(err)
+		}
 	}
 	if _, err := m.writeInstanceConfig(i, configMode{standalone: standalone}); err != nil {
 		return nil, internal(err)
@@ -313,13 +376,12 @@ func (m *module) PrepareClone(ctx context.Context, r *pb.InstanceRequest) (*pb.E
 		}
 	}
 
-	// Step 1 runs standalone with authorization disabled on loopback only so we
+	// Step 1 runs standalone with authorization disabled on a private UNIX socket (no TCP) so we
 	// can clear internal local.* collections (including local.system.* / oplog)
 	// and rotate __db_branch_admin even when cloning externally populated data.
 	var hasRS bool
 	var newPW string
-	if err := m.runTransient(ctx, i, configMode{standalone: true, authDisabled: true}, "", "", func(ctx context.Context, p int) (mongoTarget, error) {
-		t := mongoTarget{Host: "127.0.0.1", Port: p}
+	if err := m.runTransient(ctx, i, configMode{standalone: true, authDisabled: true}, "", "", func(ctx context.Context, t mongoTarget) (mongoTarget, error) {
 		var err error
 		hasRS, err = m.getClient().HasLocalReplSet(ctx, t)
 		if err != nil {
@@ -357,9 +419,9 @@ func (m *module) PrepareClone(ctx context.Context, r *pb.InstanceRequest) (*pb.E
 		if port == 0 {
 			return nil, status.Error(codes.InvalidArgument, "no mongodb port was allocated")
 		}
-		if err := m.runTransient(ctx, i, configMode{portOverride: port}, adminUser, newPW, func(ctx context.Context, p int) (mongoTarget, error) {
-			t := mongoTarget{Host: "127.0.0.1", Port: p, User: adminUser, Password: newPW}
-			memberHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
+		if err := m.runTransient(ctx, i, configMode{portOverride: port}, adminUser, newPW, func(ctx context.Context, base mongoTarget) (mongoTarget, error) {
+			t := withCreds(base, adminUser, newPW)
+			memberHost := net.JoinHostPort("127.0.0.1", strconv.Itoa(base.Port))
 			if err := m.getClient().InitReplSet(ctx, t, replSetName(i), memberHost); err != nil {
 				return t, fmt.Errorf("reinit replica set %s: %w", i.GetId(), err)
 			}
@@ -464,8 +526,8 @@ func (m *module) CreateUser(ctx context.Context, r *pb.CreateUserRequest) (*pb.E
 	if !authDisabled {
 		pingUser = adminUser
 	}
-	if err := m.runTransient(ctx, i, configMode{standalone: true, authDisabled: authDisabled}, pingUser, adminPW, func(ctx context.Context, p int) (mongoTarget, error) {
-		t := mongoTarget{Host: "127.0.0.1", Port: p, User: pingUser, Password: adminPW}
+	if err := m.runTransient(ctx, i, configMode{standalone: true, authDisabled: authDisabled}, pingUser, adminPW, func(ctx context.Context, base mongoTarget) (mongoTarget, error) {
+		t := withCreds(base, pingUser, adminPW)
 		if err := m.getClient().CreateUser(ctx, t, user, pw); err != nil {
 			return t, err
 		}

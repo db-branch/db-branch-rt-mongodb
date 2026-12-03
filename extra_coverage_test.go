@@ -391,7 +391,7 @@ func TestModule_異常系とPrepareRuntimeとTailLogとFreeze回復を検証す�
 		transientTimeout: 100 * time.Millisecond,
 		pollInterval:     5 * time.Millisecond,
 	}
-	err = modFail.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", func(context.Context, int) (mongoTarget, error) {
+	err = modFail.runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", func(context.Context, mongoTarget) (mongoTarget, error) {
 		return mongoTarget{}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "exited before ready") || !strings.Contains(err.Error(), "line3") {
@@ -406,7 +406,7 @@ func TestModule_異常系とPrepareRuntimeとTailLogとFreeze回復を検証す�
 		transientTimeout: time.Second,
 		pollInterval:     5 * time.Millisecond,
 	}
-	err = modFnFail.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", func(context.Context, int) (mongoTarget, error) {
+	err = modFnFail.runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", func(context.Context, mongoTarget) (mongoTarget, error) {
 		return mongoTarget{}, errors.New("fn boom")
 	})
 	if err == nil || !strings.Contains(err.Error(), "fn boom") || prKill.stopped == 0 {
@@ -421,8 +421,8 @@ func TestModule_異常系とPrepareRuntimeとTailLogとFreeze回復を検証す�
 		transientTimeout: time.Second,
 		pollInterval:     5 * time.Millisecond,
 	}
-	err = modShutFail.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", func(_ context.Context, port int) (mongoTarget, error) {
-		return mongoTarget{Host: "127.0.0.1", Port: port}, nil
+	err = modShutFail.runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", func(_ context.Context, base mongoTarget) (mongoTarget, error) {
+		return base, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "shutdown transient") || prKill2.stopped == 0 {
 		t.Errorf("shutdown fail = %v, stopped=%d", err, prKill2.stopped)
@@ -694,10 +694,10 @@ func TestModule_全メソッドの失敗経路と境界条件を網羅する(t *
 	// runTransient writeAtomicMode failure (mongod.init.conf is dir) & ensureInstanceDirs failure
 	iInitConfDir, _ := testInstance(t)
 	_ = os.MkdirAll(filepath.Join(iInitConfDir.StateDir, "mongod.init.conf", "sub"), 0o755)
-	if err := zero.runTransient(ctx, iInitConfDir, configMode{authDisabled: true}, "", "", nil); err == nil {
+	if err := zero.runTransient(ctx, iInitConfDir, configMode{standalone: true, authDisabled: true}, "", "", nil); err == nil {
 		t.Error("runTransient with dir mongod.init.conf must fail")
 	}
-	if err := zero.runTransient(ctx, &pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir()}, configMode{authDisabled: true}, "", "", nil); err == nil {
+	if err := zero.runTransient(ctx, &pb.InstanceSpec{DataDir: fData, StateDir: t.TempDir()}, configMode{standalone: true, authDisabled: true}, "", "", nil); err == nil {
 		t.Error("runTransient with file DataDir must fail")
 	}
 	badRunKeyState := t.TempDir()
@@ -712,18 +712,18 @@ func TestModule_全メソッドの失敗経路と境界条件を網羅する(t *
 	}
 
 	// runTransient: start error, ping timeout -> forceKill, non-zero exit without clean log
-	if err := (&module{client: &fakeClient{}, proc: &fakeProc{startErr: errors.New("exec fail")}}).runTransient(ctx, inst, configMode{authDisabled: true}, "", "", nil); err == nil {
+	if err := (&module{client: &fakeClient{}, proc: &fakeProc{startErr: errors.New("exec fail")}}).runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", nil); err == nil {
 		t.Error("runTransient startErr must fail")
 	}
 	bp := &blockingProcRunner{}
 	mTimeout := &module{client: &fakeClient{pingErr: errors.New("not ready")}, proc: bp, transientTimeout: 15 * time.Millisecond, pollInterval: 2 * time.Millisecond}
-	if err := mTimeout.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", nil); err == nil || !bp.last.killed.Load() {
+	if err := mTimeout.runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", nil); err == nil || !bp.last.killed.Load() {
 		t.Errorf("runTransient timeout = %v, killed=%v", err, bp.last != nil && bp.last.killed.Load())
 	}
 	_ = os.Remove(filepath.Join(inst.StateDir, "log", "mongod.log"))
 	mBadExit := &module{client: &fakeClient{}, proc: &fakeProc{waitErr: errors.New("exit 2")}, pollInterval: time.Millisecond}
-	if err := mBadExit.runTransient(ctx, inst, configMode{authDisabled: true}, "", "", func(_ context.Context, port int) (mongoTarget, error) {
-		return mongoTarget{Host: "127.0.0.1", Port: port}, nil
+	if err := mBadExit.runTransient(ctx, inst, configMode{standalone: true, authDisabled: true}, "", "", func(_ context.Context, base mongoTarget) (mongoTarget, error) {
+		return base, nil
 	}); err == nil || !strings.Contains(err.Error(), "transient mongod exit") {
 		t.Errorf("runTransient unclean exit = %v", err)
 	}

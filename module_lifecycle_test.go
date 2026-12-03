@@ -17,25 +17,26 @@ import (
 )
 
 type fakeClient struct {
-	hasRS         bool
-	pingErr       error
-	pingFailOnce  bool
-	pingCalls     int
-	initCalls     int
-	initRSName    string
-	initHost      string
-	ensureCalls   int
-	dropLocal     int
-	dropNonAdmin  int
-	created       map[string]string
-	locked        bool
-	unlocks       int
-	shutdowns     int
-	dumped        []string
-	dumpedDBs     [][]string
-	loaded        []string
-	failOp        string
-	lastTarget    mongoTarget
+	hasRS        bool
+	pingErr      error
+	pingFailOnce bool
+	pingCalls    int
+	initCalls    int
+	initRSName   string
+	initHost     string
+	initTarget   mongoTarget
+	ensureCalls  int
+	dropLocal    int
+	dropNonAdmin int
+	created      map[string]string
+	locked       bool
+	unlocks      int
+	shutdowns    int
+	dumped       []string
+	dumpedDBs    [][]string
+	loaded       []string
+	failOp       string
+	lastTarget   mongoTarget
 }
 
 func (c *fakeClient) errFor(op string) error {
@@ -74,6 +75,7 @@ func (c *fakeClient) InitReplSet(_ context.Context, t mongoTarget, rsName, membe
 	c.initCalls++
 	c.initRSName = rsName
 	c.initHost = memberHost
+	c.initTarget = t
 	return c.errFor("initrs")
 }
 
@@ -138,6 +140,7 @@ func (c *fakeClient) LoadArchive(_ context.Context, t mongoTarget, dumpPath stri
 
 type fakeProc struct {
 	argsHistory [][]string
+	confHistory []string // mongod.init.conf contents captured at Start
 	startErr    error
 	waitErr     error
 	stopped     int
@@ -145,6 +148,12 @@ type fakeProc struct {
 
 func (p *fakeProc) Start(_ context.Context, _ string, args ...string) (runningProc, error) {
 	p.argsHistory = append(p.argsHistory, args)
+	for i, a := range args {
+		if a == "--config" && i+1 < len(args) {
+			b, _ := os.ReadFile(args[i+1])
+			p.confHistory = append(p.confHistory, string(b))
+		}
+	}
 	if p.startErr != nil {
 		return nil, p.startErr
 	}
@@ -213,7 +222,8 @@ func TestInitializeとPrepareClone_RSとStandaloneを分離して初期化する
 	if fc.initCalls != 1 || fc.initRSName != "rs-branch-app" || fc.initHost != "127.0.0.1:40001" {
 		t.Fatalf("InitReplSet = calls:%d rs:%q host:%q", fc.initCalls, fc.initRSName, fc.initHost)
 	}
-	if fc.ensureCalls != 1 || fc.shutdowns != 1 || len(fp.argsHistory) != 1 {
+	// Initialize creates the admin on a socket-only standalone start, then initiates the replica set.
+	if fc.ensureCalls != 1 || fc.shutdowns != 2 || len(fp.argsHistory) != 2 {
 		t.Fatalf("ensure=%d shutdown=%d procs=%d", fc.ensureCalls, fc.shutdowns, len(fp.argsHistory))
 	}
 	if _, err := os.Stat(filepath.Join(inst.StateDir, "admin.pw")); err != nil {
