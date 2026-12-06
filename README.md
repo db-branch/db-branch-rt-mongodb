@@ -77,7 +77,11 @@ Running `module install` on the cluster leader (or any node via API) verifies th
 # Install the signed module release across the cluster (when published)
 sudo db-branch module install github.com/db-branch/db-branch-rt-mongodb@v<version> \
   --trust-key sha256:<fingerprint>
+```
 
+Verify the `sha256:<fingerprint>` value against the [公開鍵の指紋](#公開鍵の指紋) section below before trusting it.
+
+```bash
 # Verify every node loaded the exact same module version
 db-branch module list
 
@@ -151,7 +155,31 @@ Optional environment variables for `make integration`:
 - `DBB_MONGO_BINARY_UPGRADE_FROM=/path/to/mongod-8.0.37` — runs real binary `CheckUpgrade` + `StartUpgraded` (`8.0.37 -> 8.0.38`)
 - `DBB_MONGO_BINARY_70=/path/to/mongod-7.0.48` — verifies MongoDB 7.0 lifecycle and writes
 
+## 公開鍵の指紋
+
+Release archives bundle `<key_id>.pub` (base64-encoded raw 32-byte Ed25519 public key). Verify its SHA-256 fingerprint before passing `--trust-key`:
+
+| Key ID | SHA-256 Fingerprint |
+|---|---|
+| `db-branch-rt-2026-1` | `sha256:83fa766fc8df1aab8a4e79f3eb252dbb9820bb67945875f6d74c1a9c33a457cd` |
+
 ## Release
+
+### Recommended: Automated GitHub Actions release (tag push)
+
+Pushing a SemVer tag `v<version>` (for example `v0.1.0`) on `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml):
+
+```bash
+git tag v<version> main
+git push origin v<version>
+```
+
+1. The `verify` job checks that the tag is a valid `vMAJOR.MINOR.PATCH` SemVer on `origin/main` (matching any pinned version in `Makefile` / `packaging/nfpm.yaml`) and runs `make build`, `make test`, `go vet -tags integration ./...`, and `go vet -tags live ./...`.
+2. The `release` job runs in the `release` GitHub environment (restricted to `v*` tags), reads `RUNTIME_SIGNING_KEY`, verifies its derived public key fingerprint against [`packaging/runtime-signing-key.sha256`](packaging/runtime-signing-key.sha256) (`db-branch-rt-2026-1`), runs `make release VERSION=<version> SIGNING_KEY=... SIGNING_KEY_ID=db-branch-rt-2026-1`, removes the temporary key file, and creates the GitHub Release `v<version> (beta)` with the `amd64`/`arm64` `.tar.gz` archives and `SHA256SUMS` (using the matching section from `CHANGELOG.md` if present, or a standard release note).
+
+### Fallback: Local release build (`make release` / `make deb`)
+
+Running `make release` locally is kept as a fallback (for example, offline verification or manual recovery):
 
 ```bash
 # Build reproducible signed Linux tarballs (amd64 + arm64) and SHA256SUMS
